@@ -17,7 +17,7 @@ from PySide6.QtWidgets import (
 
 from .analyzer import analyze, recommendations
 from .audio import AudioRecorder
-from .vcclient import VCClientConnector
+from .vcclient import VCClientConnector, describe_probe
 
 ROOT = Path(__file__).resolve().parents[1]
 MODEL_DIR = ROOT / "assets" / "models" / "007"
@@ -333,10 +333,11 @@ class MainWindow(QMainWindow):
         self.settings["vcclient_probe_path"] = self.api_path.text().strip()
         self._save_settings()
         status, body = VCClientConnector(url).probe(self.api_path.text().strip())
-        if status is None:
-            QMessageBox.warning(self, "接続失敗", body)
+        level, title, message = describe_probe(status, body)
+        if level == "ok":
+            QMessageBox.information(self, title, message)
         else:
-            QMessageBox.information(self, "HTTP応答", f"HTTP {status}\n\n{body}")
+            QMessageBox.warning(self, title, message)
 
 
 def main() -> int:
