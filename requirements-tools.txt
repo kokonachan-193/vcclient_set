@@ -1,0 +1,4 @@
+# Optional libraries for Model Manager tools (model info, blending, .index shrinking).
+# CPU builds are enough: these tools do not use the GPU.
+torch>=2.2
+faiss-cpu>=1.8

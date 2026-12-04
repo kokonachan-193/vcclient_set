@@ -8,16 +8,17 @@ from pathlib import Path
 
 import sounddevice as sd
 import soundfile as sf
-from PySide6.QtCore import Qt, QUrl
+from PySide6.QtCore import QThread, Qt, QUrl, Signal
 from PySide6.QtGui import QDesktopServices, QPixmap
 from PySide6.QtWidgets import (
-    QApplication, QCheckBox, QComboBox, QDoubleSpinBox, QFileDialog, QFormLayout,
-    QHBoxLayout, QInputDialog, QLabel, QLineEdit, QListWidget, QListWidgetItem, QMainWindow,
+    QApplication, QCheckBox, QComboBox, QDialog, QDialogButtonBox, QDoubleSpinBox, QFileDialog,
+    QFormLayout, QHBoxLayout, QInputDialog, QSlider, QLabel, QLineEdit, QListWidget, QListWidgetItem, QMainWindow,
     QMessageBox, QPlainTextEdit, QPushButton, QTabWidget, QTextEdit, QVBoxLayout, QWidget,
 )
 
 from .analyzer import analyze, recommendations
 from .audio import AudioRecorder
+from . import model_tools
 from . import models as model_lib
 from .tuning import TuningSuggestion, suggest_tuning
 from .vcclient import VCClientConnector, describe_probe
@@ -26,6 +27,25 @@ ROOT = Path(__file__).resolve().parents[1]
 MODELS_ROOT = ROOT / "assets" / "models"
 RECORDINGS_DIR = ROOT / "recordings"
 CONFIG_PATH = ROOT / "config" / "settings.json"
+
+
+class ToolWorker(QThread):
+    """Runs a slow model tool off the UI thread."""
+    progress = Signal(str)
+    succeeded = Signal(object)
+    failed = Signal(str)
+
+    def __init__(self, job, parent=None):
+        super().__init__(parent)
+        self.job = job
+
+    def run(self):
+        try:
+            self.succeeded.emit(self.job(self.progress.emit))
+        except (model_tools.ModelToolError, model_lib.ModelError, OSError) as exc:
+            self.failed.emit(str(exc))
+        except Exception as exc:  # noqa: BLE001 - show anything unexpected instead of crashing
+            self.failed.emit(f"{type(exc).__name__}: {exc}")
 
 
 class MainWindow(QMainWindow):
@@ -456,7 +476,21 @@ class MainWindow(QMainWindow):
             b.clicked.connect(slot)
             row2.addWidget(b)
         right.addLayout(row2)
-        note = QLabel("モデルの重み（.pth）は書き換えません。ここで変えるのは表示名・声の高さ・推奨チューニングなどの設定です。"
+        row3 = QHBoxLayout()
+        self.tool_buttons = []
+        for text, slot in [("中身の情報（.pth / .index）", self._show_model_internals),
+                           ("モデルをブレンド…", self._blend_models),
+                           (".index を軽量化…", self._shrink_selected_index)]:
+            b = QPushButton(text)
+            b.clicked.connect(slot)
+            row3.addWidget(b)
+            self.tool_buttons.append(b)
+        right.addLayout(row3)
+        self.tools_status = QLabel()
+        self.tools_status.setWordWrap(True)
+        right.addWidget(self.tools_status)
+        self._update_tools_status()
+        note = QLabel("元の .pth / .index は書き換えません。ブレンドは新しいモデルとして保存し、軽量化した .index に置き換えるときは古い方を _trash に残します。"
                       "VCClientへの読み込み（切り替え）は、実機APIの仕様確認後に追加します。")
         note.setWordWrap(True)
         right.addWidget(note)
@@ -701,6 +735,205 @@ class MainWindow(QMainWindow):
     def _open_folder(self, path: Path):
         Path(path).mkdir(parents=True, exist_ok=True)
         QDesktopServices.openUrl(QUrl.fromLocalFile(str(path)))
+
+    # ------------------------------------------------------------------ advanced model tools
+
+    def _update_tools_status(self):
+        avail = model_tools.tools_available()
+        mark = lambda ok: "✓" if ok else "✗ 未インストール"
+        text = f"追加ツール: PyTorch {mark(avail['torch'])} / faiss {mark(avail['faiss'])}"
+        if not all(avail.values()):
+            text += "　→ setup_tools.bat を実行すると使えるようになります"
+        self.tools_status.setText(text)
+
+    def _run_tool(self, title: str, job, on_success):
+        if getattr(self, "_worker", None) is not None and self._worker.isRunning():
+            QMessageBox.information(self, title, "別の処理が実行中です。終わるまでお待ちください。")
+            return
+        for b in self.tool_buttons:
+            b.setEnabled(False)
+        self._tool_title, self._tool_on_success = title, on_success
+        self.statusBar().showMessage(f"{title}: 開始…")
+        worker = ToolWorker(job, self)
+        # Bound methods of this window => Qt delivers them on the UI thread (queued).
+        worker.progress.connect(self._on_tool_progress)
+        worker.succeeded.connect(self._on_tool_succeeded)
+        worker.failed.connect(self._on_tool_failed)
+        self._worker = worker
+        worker.start()
+
+    def _on_tool_progress(self, text: str):
+        self.statusBar().showMessage(f"{self._tool_title}: {text}")
+
+    def _on_tool_succeeded(self, result):
+        for b in self.tool_buttons:
+            b.setEnabled(True)
+        self._tool_on_success(result)
+
+    def _on_tool_failed(self, message: str):
+        for b in self.tool_buttons:
+            b.setEnabled(True)
+        self.statusBar().showMessage(f"{self._tool_title}: 失敗しました")
+        QMessageBox.warning(self, self._tool_title, message)
+
+    def _show_model_internals(self):
+        e = self._selected_model()
+        if e is None or e.pth is None:
+            QMessageBox.information(self, "中身の情報", ".pth のあるモデルを選んでください。")
+            return
+
+        def job(progress):
+            progress(".pth を読み込み中…")
+            parts = [f"■ {e.pth.name}", model_tools.format_metadata(model_tools.read_metadata(e.pth))]
+            if e.index is not None:
+                progress(".index を読み込み中…")
+                try:
+                    info = model_tools.read_index_info(e.index)
+                    parts += ["", f"■ {e.index.name}",
+                              f"特徴ベクトル数: {info['vectors']:,}",
+                              f"次元: {info['dimension']}（v1 は 256、v2 は 768 が普通です）",
+                              f"形式: {info['type']}" + (f"（IVF {info['ivf_lists']} 分割）" if "ivf_lists" in info else ""),
+                              f"サイズ: {model_lib.human_size(e.index.stat().st_size)}"]
+                except model_tools.ModelToolError as exc:
+                    parts += ["", f"■ {e.index.name}", str(exc)]
+            return "\n".join(parts)
+
+        self._run_tool("中身の情報", job, lambda text: (
+            self.statusBar().showMessage("中身の情報を読み込みました"),
+            QMessageBox.information(self, f"中身の情報 — {e.label}", text)))
+
+    def _blend_models(self):
+        candidates = [m for m in self.models if m.pth is not None]
+        if len(candidates) < 2:
+            QMessageBox.information(self, "モデルをブレンド", "ブレンドには .pth のあるモデルが2つ以上必要です。\n先に「＋ 新しいモデルを追加」でモデルを追加してください。")
+            return
+        dialog = QDialog(self)
+        dialog.setWindowTitle("モデルをブレンド")
+        form = QFormLayout(dialog)
+        combo_a, combo_b = QComboBox(), QComboBox()
+        for m in candidates:
+            combo_a.addItem(m.label, m.name)
+            combo_b.addItem(m.label, m.name)
+        sel = self._selected_model()
+        if sel is not None and combo_a.findData(sel.name) >= 0:
+            combo_a.setCurrentIndex(combo_a.findData(sel.name))
+        combo_b.setCurrentIndex(1 if combo_a.currentIndex() == 0 else 0)
+        slider = QSlider(Qt.Orientation.Horizontal)
+        slider.setRange(0, 100)
+        slider.setValue(70)
+        ratio_label = QLabel()
+        name_edit = QLineEdit()
+        index_combo = QComboBox()
+        index_combo.addItems(["A の .index を使う", "B の .index を使う", ".index なし"])
+
+        def refresh_labels():
+            pct = int(slider.value())
+            ratio_label.setText(f"A {pct}%  /  B {100 - pct}%")
+            name_edit.setText(f"{combo_a.currentData()}-{combo_b.currentData()}-{pct}")
+            index_combo.setCurrentIndex(0 if pct >= 50 else 1)
+
+        slider.valueChanged.connect(lambda *_: refresh_labels())
+        combo_a.currentIndexChanged.connect(lambda *_: refresh_labels())
+        combo_b.currentIndexChanged.connect(lambda *_: refresh_labels())
+        refresh_labels()
+        form.addRow("モデル A", combo_a)
+        form.addRow("モデル B", combo_b)
+        form.addRow("混ぜる割合", slider)
+        form.addRow("", ratio_label)
+        form.addRow("新しいモデル名", name_edit)
+        form.addRow(".index", index_combo)
+        hint = QLabel("同じ RVC バージョン・サンプルレート・ピッチ対応のモデル同士だけブレンドできます。元のモデルは変更しません。")
+        hint.setWordWrap(True)
+        form.addRow(hint)
+        buttons = QDialogButtonBox(QDialogButtonBox.StandardButton.Ok | QDialogButtonBox.StandardButton.Cancel)
+        buttons.accepted.connect(dialog.accept)
+        buttons.rejected.connect(dialog.reject)
+        form.addRow(buttons)
+        if dialog.exec() != QDialog.DialogCode.Accepted:
+            return
+        a = next(m for m in candidates if m.name == combo_a.currentData())
+        b = next(m for m in candidates if m.name == combo_b.currentData())
+        if a.name == b.name:
+            QMessageBox.warning(self, "モデルをブレンド", "A と B には別のモデルを選んでください。")
+            return
+        ratio = int(slider.value()) / 100.0
+        try:
+            name = model_lib.validate_name(name_edit.text())
+        except model_lib.ModelError as exc:
+            QMessageBox.warning(self, "モデルをブレンド", str(exc))
+            return
+        if (MODELS_ROOT / name).exists():
+            QMessageBox.warning(self, "モデルをブレンド", f"「{name}」は既にあります。別の名前にしてください。")
+            return
+        index_src = [a.index, b.index, None][index_combo.currentIndex()]
+        profile = self._blended_profile(a, b, ratio)
+
+        def job(progress):
+            tmp = MODELS_ROOT / f".blend-{name}.pth"
+            tmp.unlink(missing_ok=True)
+            try:
+                model_tools.blend_model_files(a.pth, b.pth, ratio, tmp, progress, a.name, b.name)
+                progress("モデルフォルダを作成中…")
+                return model_lib.import_model(MODELS_ROOT, name, tmp, index_src, a.image, profile)
+            finally:
+                tmp.unlink(missing_ok=True)
+
+        def done(entry):
+            self._refresh_models(select=entry.name)
+            self.statusBar().showMessage(f"ブレンドしたモデル「{entry.name}」を作りました")
+            QMessageBox.information(self, "モデルをブレンド",
+                                    f"「{entry.name}」を作りました（{a.name} {round(ratio * 100)}% + {b.name} {100 - round(ratio * 100)}%）。\n"
+                                    "「このモデルを使う」で選び、VCClient 側でもこのモデルを読み込んで試してください。")
+
+        self._run_tool("モデルをブレンド", job, done)
+
+    @staticmethod
+    def _blended_profile(a, b, ratio: float) -> dict:
+        pa, pb = a.profile, b.profile
+        profile = dict(pa)
+        fa, fb = pa.get("voice_f0_hz") or 0, pb.get("voice_f0_hz") or 0
+        if fa and fb:
+            profile["voice_f0_hz"] = round(fa ** ratio * fb ** (1 - ratio), 1)  # geometric mean = midpoint in semitones
+        else:
+            profile["voice_f0_hz"] = fa or fb
+        profile["display_name"] = ""
+        profile["voice_type"] = pa.get("voice_type") if ratio >= 0.5 else pb.get("voice_type")
+        profile["notes"] = f"ブレンド: {a.name} {round(ratio * 100)}% + {b.name} {100 - round(ratio * 100)}%"
+        return profile
+
+    def _shrink_selected_index(self):
+        e = self._selected_model()
+        if e is None or e.index is None:
+            QMessageBox.information(self, ".index を軽量化", ".index のあるモデルを選んでください。")
+            return
+        target, ok = QInputDialog.getInt(
+            self, ".index を軽量化",
+            f"{e.index.name}（{model_lib.human_size(e.index.stat().st_size)}）を軽くします。\n"
+            "残す特徴ベクトルの数（RVC の標準は 10000）:", 10000, 1000, 1_000_000, 1000)
+        if not ok:
+            return
+        generated = e.path / f".{e.name}.shrunk.index"
+
+        def job(progress):
+            generated.unlink(missing_ok=True)
+            try:
+                result = model_tools.shrink_index(e.index, generated, target, progress)
+                progress("古い .index を _trash に移動中…")
+                model_lib.install_generated_index(e, generated)
+                return result
+            finally:
+                generated.unlink(missing_ok=True)
+
+        def done(r):
+            self._refresh_models(select=e.name)
+            self.statusBar().showMessage(".index を軽量化しました")
+            QMessageBox.information(self, ".index を軽量化",
+                                    f"特徴ベクトル: {r['before_vectors']:,} → {r['after_vectors']:,}\n"
+                                    f"サイズ: {model_lib.human_size(r['before_bytes'])} → {model_lib.human_size(r['after_bytes'])}\n\n"
+                                    "元の .index は assets/models/_trash に残しています。声の違いを聞き比べて、"
+                                    "元に戻したい場合は _trash からファイルを戻してください。")
+
+        self._run_tool(".index を軽量化", job, done)
 
     def _settings_page(self):
         page = QWidget()

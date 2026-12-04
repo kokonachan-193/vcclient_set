@@ -136,7 +136,7 @@ def save_profile(model_dir: Path, profile: dict) -> dict:
 
 def scan_model(model_dir: Path) -> ModelEntry:
     model_dir = Path(model_dir)
-    files = sorted(p for p in model_dir.iterdir() if p.is_file())
+    files = sorted(p for p in model_dir.iterdir() if p.is_file() and not p.name.startswith("."))
     entry = ModelEntry(
         name=model_dir.name,
         path=model_dir,
@@ -242,6 +242,19 @@ def add_file(entry: ModelEntry, src: Path) -> ModelEntry:
         _archive(entry.path.parent, old, f"{entry.name}-replaced")
     shutil.copy2(src, entry.path / f"{entry.name}{suffix}")
     return scan_model(entry.path)
+
+
+def install_generated_index(entry: ModelEntry, generated: Path) -> Path:
+    """Move a freshly generated .index (inside the model folder) into place; archive the old one."""
+    generated = Path(generated)
+    if generated.suffix.lower() != ".index" or not generated.is_file():
+        raise ModelError("生成された .index が見つかりません。")
+    for old in entry.index_files:
+        if old.resolve() != generated.resolve():
+            _archive(entry.path.parent, old, f"{entry.name}-replaced")
+    final = entry.path / f"{entry.name}.index"
+    generated.replace(final)
+    return final
 
 
 def rename_model(root: Path, old: str, new: str) -> ModelEntry:

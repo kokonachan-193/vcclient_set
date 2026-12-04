@@ -49,6 +49,12 @@ Models live in `assets/models/<name>/` (one `.pth`, optional `.index` and image)
 - replace the `.index` or image, rename, show file sizes and SHA-256, open the folder
 - move a model to `assets/models/_trash` (never deleted outright)
 
+### Model tools (optional: run `setup_tools.bat` once)
+`setup_tools.bat` installs CPU builds of PyTorch and faiss into `.venv` (`requirements-tools.txt`). Then the Model Manager offers:
+- **中身の情報** — reads the `.pth` header (RVC version, sample rate, pitch support, parameter count, info text) and the `.index` (vector count, dimension). `.pth` files are loaded with `torch.load(weights_only=True)` only; files that need a full unpickle are refused.
+- **モデルをブレンド** — weighted average of two compatible models (same RVC version, sample rate and pitch support) saved as a new model; choose which `.index` to use. Sources are not modified.
+- **.index を軽量化** — reduces the `.index` to N k-means representatives (RVC's standard is 10,000) and rebuilds it the way RVC does; the original is moved to `assets/models/_trash`.
+
 Saving in **Voice Tuning** (or auto-tuning after analysis) also updates the active model's settings. `.pth` weights are never modified or unpickled. Loading a model into VCClient is not automated yet (its API is still unverified).
 
 ## Automatic tuning from the voice report
