@@ -43,3 +43,6 @@ The F0 and SNR values are lightweight estimates for troubleshooting, not calibra
 
 Run the analyzer unit tests with:
 `python -m unittest discover -s tests`
+
+## Research tools (separate)
+`research/` contains the independent KANON KAS research package (KAS-3.68 identifier reconciliation). It does not affect VoiceCraft Studio. See `research/README.md`.
