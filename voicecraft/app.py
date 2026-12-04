@@ -140,12 +140,51 @@ class MainWindow(QMainWindow):
                 return
 
             metrics = analyze(samples, int(self.settings["sample_rate"]))
-            lines = ["VOICE ANALYSIS", "=" * 42]
-            lines.extend(f"{key}: {value:.4f}" if isinstance(value, float) else f"{key}: {value}"
-                         for key, value in metrics.items())
-            lines.extend(["", "SUGGESTIONS"])
+            sections = [
+                ("録音・入力", [
+                    ("録音時間", f'{metrics["duration_s"]:.1f} 秒'),
+                    ("サンプルレート", f'{metrics["sample_rate_hz"]:,} Hz'),
+                    ("全体 RMS", f'{metrics["overall_rms_dbfs"]:.1f} dBFS'),
+                    ("全体ピーク", f'{metrics["overall_peak_dbfs"]:.1f} dBFS'),
+                    ("クリッピング", f'{metrics["clipping_percent"]:.3f} %'),
+                ]),
+                ("発話区間の検出", [
+                    ("発話率", f'{metrics["speech_activity_percent"]:.1f} %'),
+                    ("無音率", f'{metrics["silence_percent"]:.1f} %'),
+                    ("発話 RMS", f'{metrics["speech_rms_dbfs"]:.1f} dBFS'),
+                    ("発話ピーク", f'{metrics["speech_peak_dbfs"]:.1f} dBFS'),
+                    ("発話音量幅", f'{metrics["speech_dynamic_range_db"]:.1f} dB'),
+                    ("発話フレーム RMS P10/P50/P90",
+                     f'{metrics["speech_frame_rms_p10_dbfs"]:.1f} / {metrics["speech_frame_rms_p50_dbfs"]:.1f} / {metrics["speech_frame_rms_p90_dbfs"]:.1f} dBFS'),
+                ]),
+                ("声の高さ・抑揚", [
+                    ("推定平均F0", f'{metrics["f0_median_hz"]:.1f} Hz' if metrics["f0_median_hz"] else "推定できず"),
+                    ("F0 10〜90 percentile", f'{metrics["f0_p10_hz"]:.1f}〜{metrics["f0_p90_hz"]:.1f} Hz' if metrics["f0_median_hz"] else "—"),
+                    ("F0標準偏差", f'{metrics["f0_std_hz"]:.1f} Hz' if metrics["f0_median_hz"] else "—"),
+                    ("有声音フレーム率", f'{metrics["voiced_frame_percent"]:.1f} %'),
+                    ("ピッチ推定信頼度", f'{metrics["pitch_confidence_mean"]:.2f}'),
+                ]),
+                ("声質・スペクトル", [
+                    ("スペクトル重心", f'{metrics["spectral_centroid_hz"]:.1f} Hz'),
+                    ("スペクトルロールオフ 85%", f'{metrics["spectral_rolloff_85_hz"]:.1f} Hz'),
+                    ("スペクトル帯域幅", f'{metrics["spectral_bandwidth_hz"]:.1f} Hz'),
+                    ("スペクトル平坦度", f'{metrics["spectral_flatness"]:.3f}'),
+                    ("ゼロ交差率（発話）", f'{metrics["zero_crossing_rate_speech"]:.3f}'),
+                ]),
+            ]
+            lines = ["VOICECRAFT — VOICE ANALYSIS", "=" * 54]
+            for title, values in sections:
+                lines.extend(["", f"[ {title} ]"])
+                lines.extend(f"{name:<26} {value}" for name, value in values)
+            lines.extend(["", "[ 改善アドバイス ]"])
             lines.extend(f"• {tip}" for tip in recommendations(metrics))
-            self.analysis_output.setPlainText("\n".join(lines))
+            lines.extend([
+                "",
+                "[ 測定上の注意 ]",
+                "F0は自己相関による概算です。声質・性別・年齢・人間らしさを断定する指標ではありません。",
+                "スペクトル重心は明るさの傾向を示す値で、良し悪しを直接表すものではありません。",
+            ])
+            self.analysis_output.setPlainText("\\n".join(lines))
 
             RECORDINGS_DIR.mkdir(parents=True, exist_ok=True)
             sf.write(RECORDINGS_DIR / "last_input.wav", samples, int(self.settings["sample_rate"]))
