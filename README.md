@@ -1,0 +1,31 @@
+# VoiceCraft Studio
+
+RVC voice analysis and tuning companion for **VCClient 2.x CUDA** on Windows, targeting an NVIDIA RTX 5060.
+
+## Current implementation
+- PySide6 desktop GUI (dark interface)
+- Microphone enumeration and recording
+- Acoustic analysis: RMS/peak dBFS, clipping ratio, spectral centroid, zero-crossing rate
+- Human-readable input-quality suggestions
+- Local tuning profiles (Pitch, Index Rate, Protect, RMS mix)
+- 007 model file presence check
+- Configurable VCClient HTTP connectivity probe
+
+## Setup
+1. Install **64-bit Python 3.11**.
+2. Clone this repository.
+3. Put your licensed model files here:
+   - `assets/models/007/007.pth`
+   - `assets/models/007/007.index`
+4. Run `setup.bat`, then `start.bat`.
+
+## CUDA / RTX 5060
+The GUI and acoustic analyzer do not require CUDA. VCClient remains responsible for RVC inference on the RTX 5060. Install the CUDA-enabled VCClient build separately and start it before connecting.
+
+## VCClient integration status
+The first version deliberately does not send guessed write requests. VCClient 2.x API routes and payload fields must be verified against the exact installed build before applying settings. The current connector only performs a configurable GET probe. Once the API schema is confirmed, the next milestone is read-current-state → user-confirmed apply → read-back verification.
+
+## Important
+- The acoustic indicators are measurements, not an objective "human-likeness score".
+- Use A/B listening with matched loudness to judge converted speech.
+- Model files are not committed to Git. Keep private/licensed weights out of the repository.
