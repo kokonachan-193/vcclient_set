@@ -5,3 +5,4 @@ config/settings.json
 recordings/*.wav
 assets/models/**/*.pth
 assets/models/**/*.index
+.pytest_cache/
