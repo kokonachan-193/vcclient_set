@@ -41,6 +41,14 @@ The analyzer now reports:
 
 The F0 and SNR values are lightweight estimates for troubleshooting, not calibrated studio measurements. A room with no true silent interval can make the noise estimate unreliable.
 
+## Automatic tuning from the voice report
+After each recording is analysed, VoiceCraft updates the **Voice Tuning** values automatically (can be turned off with the checkbox) and adds section 07 to the report with the reason for each value:
+- **Pitch**: `12 × log2(model F0 ÷ your F0 median)`, rounded. Enter the model's voice pitch in **モデルの声の高さ (Hz)**; while it is unset, Pitch is left unchanged.
+- **Protect**: raised from 0.33 when pitch tracking is unstable (low periodicity confidence or large F0 spread).
+- **Index Rate**: lowered from 0.65 when the SNR proxy indicates a noisy room.
+- **RMS Mix**: adjusted from 0.25 when the speech dynamic range is very large or very small.
+Recording advice (gain, muffled mic placement) is shown alongside but never changes values. Suggestions are starting points for A/B listening.
+
 Run the analyzer unit tests with:
 `python -m unittest discover -s tests`
 

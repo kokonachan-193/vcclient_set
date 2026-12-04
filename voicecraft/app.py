@@ -10,13 +10,14 @@ import sounddevice as sd
 import soundfile as sf
 from PySide6.QtCore import Qt
 from PySide6.QtWidgets import (
-    QApplication, QComboBox, QDoubleSpinBox, QFileDialog, QFormLayout,
+    QApplication, QCheckBox, QComboBox, QDoubleSpinBox, QFileDialog, QFormLayout,
     QHBoxLayout, QLabel, QLineEdit, QMainWindow, QMessageBox, QPushButton,
     QTabWidget, QTextEdit, QVBoxLayout, QWidget,
 )
 
 from .analyzer import analyze, recommendations
 from .audio import AudioRecorder
+from .tuning import TuningSuggestion, suggest_tuning
 from .vcclient import VCClientConnector, describe_probe
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -34,6 +35,7 @@ class MainWindow(QMainWindow):
         self.recorder: AudioRecorder | None = None
         self.last_samples = None
         self.last_metrics = None
+        self.last_suggestion: TuningSuggestion | None = None
         self.tabs = QTabWidget()
         self.setCentralWidget(self.tabs)
         self.tabs.addTab(self._overview_page(), "Overview")
@@ -46,7 +48,7 @@ class MainWindow(QMainWindow):
     def _load_settings(self) -> dict:
         defaults = {"sample_rate": 48000, "vcclient_url": "http://127.0.0.1:18888",
                     "vcclient_probe_path": "/", "pitch": 0.0, "index_rate": 0.65,
-                    "protect": 0.33, "rms_mix": 0.25}
+                    "protect": 0.33, "rms_mix": 0.25, "model_f0_hz": 0.0, "auto_tune": True}
         try:
             if CONFIG_PATH.exists():
                 defaults.update(json.loads(CONFIG_PATH.read_text(encoding="utf-8")))
@@ -154,18 +156,23 @@ class MainWindow(QMainWindow):
             rate = int(self.settings["sample_rate"])
             metrics = analyze(samples, rate)
             self.last_samples, self.last_metrics = samples, metrics
-            self.analysis_output.setPlainText(self._format_report(metrics))
+            self.last_suggestion = None
+            if self.auto_tune_check.isChecked():
+                self.last_suggestion = self._apply_suggestion(metrics)
+            self.analysis_output.setPlainText(self._format_report(metrics, self.last_suggestion))
             self.save_report_button.setEnabled(True)
             self.save_wav_button.setEnabled(True)
             RECORDINGS_DIR.mkdir(parents=True, exist_ok=True)
             sf.write(RECORDINGS_DIR / "last_input.wav", samples, rate)
-            self.statusBar().showMessage("分析完了 • recordings/last_input.wav")
+            self.statusBar().showMessage(
+                "分析完了 • Voice Tuning に推奨値を反映しました • recordings/last_input.wav"
+                if self.last_suggestion else "分析完了 • recordings/last_input.wav")
         except Exception as exc:
             self.recorder = None
             self.record_button.setText("● 録音開始")
             QMessageBox.critical(self, "分析エラー", str(exc))
 
-    def _format_report(self, m: dict) -> str:
+    def _format_report(self, m: dict, suggestion: TuningSuggestion | None = None) -> str:
         def val(key, unit="", digits=1):
             v = m.get(key)
             return "算出不可" if v is None else f"{v:.{digits}f}{unit}"
@@ -218,6 +225,17 @@ class MainWindow(QMainWindow):
             lines.extend(f"{name:<27} {value}" for name, value in values)
         lines.extend(["", "[ 06 • 改善アドバイス ]"])
         lines.extend(f"• {tip}" for tip in recommendations(m))
+        if suggestion is not None:
+            v = suggestion.values
+            lines.extend(["", "[ 07 • 推奨チューニング（Voice Tuning に自動反映済み） ]",
+                          f"{'Pitch / semitones':<27} {v['pitch']:+.0f}",
+                          f"{'Index Rate':<27} {v['index_rate']:.2f}",
+                          f"{'Protect':<27} {v['protect']:.2f}",
+                          f"{'RMS Mix':<27} {v['rms_mix']:.2f}", ""])
+            lines.extend(f"• {r}" for r in suggestion.reasons)
+            if suggestion.advice:
+                lines.append("")
+                lines.extend(f"• {a}" for a in suggestion.advice)
         lines.extend([
             "", "[ 測定上の注意 ]",
             "SNRは無音フレームを環境ノイズとみなす簡易参考値です。無音区間がない場合は算出できません。",
@@ -240,7 +258,7 @@ class MainWindow(QMainWindow):
                     writer.writerow(["metric", "value"])
                     writer.writerows(self.last_metrics.items())
             elif target.suffix.lower() == ".txt":
-                target.write_text(self._format_report(self.last_metrics), encoding="utf-8")
+                target.write_text(self._format_report(self.last_metrics, self.last_suggestion), encoding="utf-8")
             else:
                 target.write_text(json.dumps(self.last_metrics, ensure_ascii=False, indent=2), encoding="utf-8")
             self.statusBar().showMessage(f"レポート保存: {target}")
@@ -272,19 +290,70 @@ class MainWindow(QMainWindow):
             control.setValue(float(self.settings.get(key, default)))
             self.tuning_controls[key] = control
             form.addRow(label, control)
+        self.model_f0_control = QDoubleSpinBox()
+        self.model_f0_control.setRange(0, 1000)
+        self.model_f0_control.setDecimals(1)
+        self.model_f0_control.setSingleStep(1.0)
+        self.model_f0_control.setSuffix(" Hz")
+        self.model_f0_control.setSpecialValueText("未設定")
+        self.model_f0_control.setValue(float(self.settings.get("model_f0_hz", 0.0)))
+        form.addRow("モデルの声の高さ", self.model_f0_control)
         layout.addLayout(form)
+        layout.addWidget(QLabel("目安: 男性 110〜130 Hz / 中性的 150〜180 Hz / 女性 200〜240 Hz。"
+                                "モデルの元音声を Voice Analyzer で測った F0中央値 を入れると最も正確です。"))
+        self.auto_tune_check = QCheckBox("声の分析後、推奨値を自動で反映する")
+        self.auto_tune_check.setChecked(bool(self.settings.get("auto_tune", True)))
+        self.auto_tune_check.toggled.connect(self._toggle_auto_tune)
+        layout.addWidget(self.auto_tune_check)
+        buttons = QHBoxLayout()
+        recalc = QPushButton("最新の分析結果から再計算")
+        recalc.clicked.connect(self._recalculate_tuning)
+        buttons.addWidget(recalc)
         save = QPushButton("プロファイル保存")
         save.clicked.connect(self._save_tuning)
-        layout.addWidget(save)
+        buttons.addWidget(save)
+        layout.addLayout(buttons)
+        self.tuning_reasons = QLabel("Voice Analyzer で録音・分析すると、結果に合わせて値が自動で変わり、理由がここに表示されます。")
+        self.tuning_reasons.setWordWrap(True)
+        self.tuning_reasons.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
+        self.tuning_reasons.setStyleSheet("background:#202c3c;border-radius:8px;padding:10px;")
+        layout.addWidget(self.tuning_reasons)
         note = QLabel("現時点ではVoiceCraft内の設定プロファイルです。VCClientへの反映は、実機APIの仕様確認後に追加します。")
         note.setWordWrap(True)
         layout.addWidget(note)
         layout.addStretch()
         return page
 
+    def _apply_suggestion(self, metrics: dict) -> TuningSuggestion:
+        model_f0 = self.model_f0_control.value() or None
+        suggestion = suggest_tuning(metrics, model_f0, self.tuning_controls["pitch"].value())
+        for key, value in suggestion.values.items():
+            self.tuning_controls[key].setValue(value)
+            self.settings[key] = value
+        self.settings["model_f0_hz"] = self.model_f0_control.value()
+        self._save_settings()
+        text = "分析結果から自動で設定しました:\n" + "\n".join(f"• {r}" for r in suggestion.reasons)
+        if suggestion.advice:
+            text += "\n\n録音のアドバイス:\n" + "\n".join(f"• {a}" for a in suggestion.advice)
+        self.tuning_reasons.setText(text)
+        return suggestion
+
+    def _recalculate_tuning(self):
+        if self.last_metrics is None:
+            QMessageBox.information(self, "再計算", "先に Voice Analyzer で録音・分析してください。")
+            return
+        self.last_suggestion = self._apply_suggestion(self.last_metrics)
+        self.analysis_output.setPlainText(self._format_report(self.last_metrics, self.last_suggestion))
+        self.statusBar().showMessage("推奨値を再計算して反映しました")
+
+    def _toggle_auto_tune(self, checked: bool):
+        self.settings["auto_tune"] = bool(checked)
+        self._save_settings()
+
     def _save_tuning(self):
         for key, control in self.tuning_controls.items():
             self.settings[key] = control.value()
+        self.settings["model_f0_hz"] = self.model_f0_control.value()
         self._save_settings()
         QMessageBox.information(self, "保存", "プロファイルを保存しました。")
 
