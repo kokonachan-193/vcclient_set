@@ -8,20 +8,22 @@ from pathlib import Path
 
 import sounddevice as sd
 import soundfile as sf
-from PySide6.QtCore import Qt
+from PySide6.QtCore import Qt, QUrl
+from PySide6.QtGui import QDesktopServices, QPixmap
 from PySide6.QtWidgets import (
     QApplication, QCheckBox, QComboBox, QDoubleSpinBox, QFileDialog, QFormLayout,
-    QHBoxLayout, QLabel, QLineEdit, QMainWindow, QMessageBox, QPushButton,
-    QTabWidget, QTextEdit, QVBoxLayout, QWidget,
+    QHBoxLayout, QInputDialog, QLabel, QLineEdit, QListWidget, QListWidgetItem, QMainWindow,
+    QMessageBox, QPlainTextEdit, QPushButton, QTabWidget, QTextEdit, QVBoxLayout, QWidget,
 )
 
 from .analyzer import analyze, recommendations
 from .audio import AudioRecorder
+from . import models as model_lib
 from .tuning import TuningSuggestion, suggest_tuning
 from .vcclient import VCClientConnector, describe_probe
 
 ROOT = Path(__file__).resolve().parents[1]
-MODEL_DIR = ROOT / "assets" / "models" / "007"
+MODELS_ROOT = ROOT / "assets" / "models"
 RECORDINGS_DIR = ROOT / "recordings"
 CONFIG_PATH = ROOT / "config" / "settings.json"
 
@@ -43,12 +45,19 @@ class MainWindow(QMainWindow):
         self.tabs.addTab(self._tuning_page(), "Voice Tuning")
         self.tabs.addTab(self._models_page(), "Model Manager")
         self.tabs.addTab(self._settings_page(), "Settings")
+        self._seed_active_profile()
         self.statusBar().showMessage("Ready • Voice diagnostics")
+
+    def _seed_active_profile(self):
+        """First run with an existing model folder: keep the current tuning values as its profile."""
+        e = self._active_model()
+        if e is not None and not (e.path / model_lib.PROFILE_NAME).exists():
+            self._persist_active_profile()
 
     def _load_settings(self) -> dict:
         defaults = {"sample_rate": 48000, "vcclient_url": "http://127.0.0.1:18888",
                     "vcclient_probe_path": "/", "pitch": 0.0, "index_rate": 0.65,
-                    "protect": 0.33, "rms_mix": 0.25, "model_f0_hz": 0.0, "auto_tune": True}
+                    "protect": 0.33, "rms_mix": 0.25, "model_f0_hz": 0.0, "auto_tune": True, "active_model": ""}
         try:
             if CONFIG_PATH.exists():
                 defaults.update(json.loads(CONFIG_PATH.read_text(encoding="utf-8")))
@@ -70,10 +79,12 @@ class MainWindow(QMainWindow):
         row = QHBoxLayout()
         for title_text, detail in [
             ("MIC INPUT", "録音・声質・ノイズ診断"),
-            ("RVC MODEL", "007.pth / 007.index 検出"),
+            ("RVC MODEL", "__ACTIVE_MODEL__"),
             ("VCCLIENT", "API仕様確認後に安全に連携"),
         ]:
             card = QLabel(f"{title_text}\n{detail}")
+            if detail == "__ACTIVE_MODEL__":
+                self.overview_model_card = card
             card.setAlignment(Qt.AlignmentFlag.AlignCenter)
             card.setMinimumHeight(110)
             card.setStyleSheet("background:#202c3c;border-radius:12px;padding:16px;font-size:15px;")
@@ -298,6 +309,8 @@ class MainWindow(QMainWindow):
         self.model_f0_control.setSpecialValueText("未設定")
         self.model_f0_control.setValue(float(self.settings.get("model_f0_hz", 0.0)))
         form.addRow("モデルの声の高さ", self.model_f0_control)
+        self.tuning_model_label = QLabel()
+        layout.addWidget(self.tuning_model_label)
         layout.addLayout(form)
         layout.addWidget(QLabel("目安: 男性 110〜130 Hz / 中性的 150〜180 Hz / 女性 200〜240 Hz。"
                                 "モデルの元音声を Voice Analyzer で測った F0中央値 を入れると最も正確です。"))
@@ -332,6 +345,7 @@ class MainWindow(QMainWindow):
             self.settings[key] = value
         self.settings["model_f0_hz"] = self.model_f0_control.value()
         self._save_settings()
+        self._persist_active_profile()
         text = "分析結果から自動で設定しました:\n" + "\n".join(f"• {r}" for r in suggestion.reasons)
         if suggestion.advice:
             text += "\n\n録音のアドバイス:\n" + "\n".join(f"• {a}" for a in suggestion.advice)
@@ -355,27 +369,338 @@ class MainWindow(QMainWindow):
             self.settings[key] = control.value()
         self.settings["model_f0_hz"] = self.model_f0_control.value()
         self._save_settings()
-        QMessageBox.information(self, "保存", "プロファイルを保存しました。")
+        saved_to = self._persist_active_profile()
+        QMessageBox.information(self, "保存", "プロファイルを保存しました。" +
+                                (f"\nモデル「{saved_to}」の設定にも保存しました。" if saved_to else ""))
+
+    # ------------------------------------------------------------------ Model Manager
 
     def _models_page(self):
         page = QWidget()
-        layout = QVBoxLayout(page)
-        self.model_status = QLabel()
-        self.model_status.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
-        layout.addWidget(self.model_status)
-        refresh = QPushButton("モデル状態を更新")
-        refresh.clicked.connect(self._refresh_models)
-        layout.addWidget(refresh)
+        outer = QHBoxLayout(page)
+
+        left = QVBoxLayout()
+        left.addWidget(QLabel("モデル一覧（★ = 使用中）"))
+        self.model_list = QListWidget()
+        self.model_list.currentItemChanged.connect(lambda *_: self._show_selected_model())
+        left.addWidget(self.model_list, 1)
+        add = QPushButton("＋ 新しいモデルを追加")
+        add.clicked.connect(self._import_model)
+        left.addWidget(add)
+        refresh = QPushButton("一覧を更新")
+        refresh.clicked.connect(lambda: self._refresh_models())
+        left.addWidget(refresh)
+        open_root = QPushButton("models フォルダを開く")
+        open_root.clicked.connect(lambda: self._open_folder(MODELS_ROOT))
+        left.addWidget(open_root)
+        outer.addLayout(left, 1)
+
+        right = QVBoxLayout()
+        top = QHBoxLayout()
+        self.model_image = QLabel("画像なし")
+        self.model_image.setFixedSize(160, 160)
+        self.model_image.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self.model_image.setStyleSheet("background:#202c3c;border-radius:8px;")
+        top.addWidget(self.model_image)
+        self.model_info = QLabel()
+        self.model_info.setWordWrap(True)
+        self.model_info.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
+        top.addWidget(self.model_info, 1)
+        right.addLayout(top)
+
+        form = QFormLayout()
+        self.model_display_name = QLineEdit()
+        form.addRow("表示名", self.model_display_name)
+        self.model_voice_type = QComboBox()
+        self.model_voice_type.setEditable(True)
+        self.model_voice_type.addItems(["", "男性", "女性", "中性的", "少年", "その他"])
+        form.addRow("声のタイプ", self.model_voice_type)
+        self.model_profile_controls = {}
+        for key, label, low, high, step, decimals, suffix in [
+            ("voice_f0_hz", "モデルの声の高さ", 0, 1000, 1.0, 1, " Hz"),
+            ("pitch", "Pitch / semitones", -24, 24, 1.0, 2, ""),
+            ("index_rate", "Index Rate", 0, 1, 0.01, 2, ""),
+            ("protect", "Protect", 0, 0.5, 0.01, 2, ""),
+            ("rms_mix", "RMS Mix", 0, 1, 0.01, 2, ""),
+        ]:
+            control = QDoubleSpinBox()
+            control.setRange(low, high)
+            control.setSingleStep(step)
+            control.setDecimals(decimals)
+            control.setSuffix(suffix)
+            if key == "voice_f0_hz":
+                control.setSpecialValueText("未設定")
+            self.model_profile_controls[key] = control
+            form.addRow(label, control)
+        self.model_notes = QPlainTextEdit()
+        self.model_notes.setPlaceholderText("メモ（入手元、ライセンス、得意な声など）")
+        self.model_notes.setMaximumHeight(90)
+        form.addRow("メモ", self.model_notes)
+        right.addLayout(form)
+
+        row1 = QHBoxLayout()
+        for text, slot in [("設定を保存", self._save_model_profile),
+                           ("このモデルを使う", self._activate_model),
+                           ("Voice Tuning の値を取り込む", self._pull_tuning_into_model)]:
+            b = QPushButton(text)
+            b.clicked.connect(slot)
+            row1.addWidget(b)
+        right.addLayout(row1)
+        row2 = QHBoxLayout()
+        for text, slot in [(".index / 画像を差し替え", self._replace_model_file),
+                           ("名前を変更", self._rename_model),
+                           ("ファイルの詳細（SHA-256）", self._show_model_hashes),
+                           ("フォルダを開く", lambda: self._selected_model() and self._open_folder(self._selected_model().path)),
+                           ("ゴミ箱へ移動", self._archive_model)]:
+            b = QPushButton(text)
+            b.clicked.connect(slot)
+            row2.addWidget(b)
+        right.addLayout(row2)
+        note = QLabel("モデルの重み（.pth）は書き換えません。ここで変えるのは表示名・声の高さ・推奨チューニングなどの設定です。"
+                      "VCClientへの読み込み（切り替え）は、実機APIの仕様確認後に追加します。")
+        note.setWordWrap(True)
+        right.addWidget(note)
+        right.addStretch()
+        outer.addLayout(right, 2)
+
         self._refresh_models()
-        layout.addStretch()
         return page
 
-    def _refresh_models(self):
-        pth, index = MODEL_DIR / "007.pth", MODEL_DIR / "007.index"
-        self.model_status.setText(
-            f"007.pth: {'検出' if pth.is_file() else '未検出'}\n"
-            f"007.index: {'検出' if index.is_file() else '未検出'}\n\n配置先: {MODEL_DIR}"
-        )
+    def _refresh_models(self, select: str | None = None):
+        self.models = model_lib.list_models(MODELS_ROOT)
+        names = [e.name for e in self.models]
+        active = self.settings.get("active_model") or ""
+        if active not in names:
+            active = names[0] if names else ""
+            self.settings["active_model"] = active
+            self._save_settings()
+            fallback = next((e for e in self.models if e.name == active), None)
+            # Switch the tuning values to the new active model, unless it has no saved
+            # profile yet (then the current values are kept and become its profile).
+            if fallback is not None and (fallback.path / model_lib.PROFILE_NAME).exists():
+                self._load_profile_into_tuning(fallback.profile)
+        current = select or (self._selected_model().name if self._selected_model() else active)
+        self.model_list.blockSignals(True)
+        self.model_list.clear()
+        for e in self.models:
+            mark = "★ " if e.name == active else "　 "
+            warn = " ⚠" if not e.pth else ""
+            item = QListWidgetItem(mark + e.label + warn)
+            item.setData(Qt.ItemDataRole.UserRole, e.name)
+            self.model_list.addItem(item)
+            if e.name == current:
+                self.model_list.setCurrentItem(item)
+        self.model_list.blockSignals(False)
+        if self.model_list.currentItem() is None and self.model_list.count():
+            self.model_list.setCurrentRow(0)
+        self._show_selected_model()
+        self._update_active_labels()
+
+    def _selected_model(self):
+        if not hasattr(self, "model_list"):
+            return None
+        item = self.model_list.currentItem()
+        if item is None:
+            return None
+        name = item.data(Qt.ItemDataRole.UserRole)
+        return next((e for e in getattr(self, "models", []) if e.name == name), None)
+
+    def _active_model(self):
+        name = self.settings.get("active_model")
+        return next((e for e in getattr(self, "models", []) if e.name == name), None)
+
+    def _show_selected_model(self):
+        e = self._selected_model()
+        if e is None:
+            self.model_info.setText(f"モデルがありません。「＋ 新しいモデルを追加」から .pth を追加してください。\n配置先: {MODELS_ROOT}")
+            self.model_image.setPixmap(QPixmap())
+            self.model_image.setText("画像なし")
+            return
+        lines = [f"<b>{e.label}</b>" + ("　<span style='color:#7fd1ff'>★ 使用中</span>"
+                                         if e.name == self.settings.get("active_model") else ""),
+                 f"フォルダ: {e.path}"]
+        for p in e.pth_files + e.index_files:
+            lines.append(f"{p.name} — {model_lib.human_size(p.stat().st_size)}")
+        for problem in e.problems():
+            lines.append(f"<span style='color:#ffb86b'>⚠ {problem}</span>")
+        self.model_info.setText("<br>".join(lines))
+        pixmap = QPixmap(str(e.image)) if e.image else QPixmap()
+        if pixmap.isNull():
+            self.model_image.setPixmap(QPixmap())
+            self.model_image.setText("画像なし")
+        else:
+            self.model_image.setPixmap(pixmap.scaled(160, 160, Qt.AspectRatioMode.KeepAspectRatio,
+                                                     Qt.TransformationMode.SmoothTransformation))
+        prof = e.profile
+        self.model_display_name.setText(prof.get("display_name") or e.name)
+        self.model_voice_type.setCurrentText(prof.get("voice_type", ""))
+        for key, control in self.model_profile_controls.items():
+            control.setValue(float(prof.get(key, model_lib.PROFILE_DEFAULTS[key])))
+        self.model_notes.setPlainText(prof.get("notes", ""))
+
+    def _form_profile(self) -> dict:
+        profile = {key: c.value() for key, c in self.model_profile_controls.items()}
+        profile.update(display_name=self.model_display_name.text().strip(),
+                       voice_type=self.model_voice_type.currentText().strip(),
+                       notes=self.model_notes.toPlainText())
+        return profile
+
+    def _save_model_profile(self, quiet: bool = False):
+        e = self._selected_model()
+        if e is None:
+            return
+        model_lib.save_profile(e.path, self._form_profile())
+        if e.name == self.settings.get("active_model"):
+            self._load_profile_into_tuning(model_lib.load_profile(e.path))
+        self._refresh_models(select=e.name)
+        if not quiet:
+            self.statusBar().showMessage(f"モデル「{e.name}」の設定を保存しました")
+
+    def _activate_model(self):
+        e = self._selected_model()
+        if e is None:
+            return
+        if e.pth is None:
+            QMessageBox.warning(self, "使用できません", ".pth ファイルがないモデルは使用できません。")
+            return
+        model_lib.save_profile(e.path, self._form_profile())
+        self.settings["active_model"] = e.name
+        self._save_settings()
+        self._load_profile_into_tuning(model_lib.load_profile(e.path))
+        self._refresh_models(select=e.name)
+        self.statusBar().showMessage(f"「{e.name}」を使用中にしました • Voice Tuning にこのモデルの設定を読み込みました")
+
+    def _load_profile_into_tuning(self, profile: dict):
+        for key in ("pitch", "index_rate", "protect", "rms_mix"):
+            self.tuning_controls[key].setValue(float(profile[key]))
+            self.settings[key] = float(profile[key])
+        self.model_f0_control.setValue(float(profile["voice_f0_hz"]))
+        self.settings["model_f0_hz"] = float(profile["voice_f0_hz"])
+        self._save_settings()
+        self._update_active_labels()
+
+    def _pull_tuning_into_model(self):
+        for key in ("pitch", "index_rate", "protect", "rms_mix"):
+            self.model_profile_controls[key].setValue(self.tuning_controls[key].value())
+        self.model_profile_controls["voice_f0_hz"].setValue(self.model_f0_control.value())
+        self.statusBar().showMessage("Voice Tuning の値を取り込みました（「設定を保存」で確定します）")
+
+    def _persist_active_profile(self) -> str | None:
+        e = self._active_model()
+        if e is None:
+            return None
+        profile = model_lib.load_profile(e.path)
+        for key in ("pitch", "index_rate", "protect", "rms_mix"):
+            profile[key] = self.tuning_controls[key].value()
+        profile["voice_f0_hz"] = self.model_f0_control.value()
+        e.profile = model_lib.save_profile(e.path, profile)
+        if self._selected_model() is e:
+            self._show_selected_model()
+        return e.name
+
+    def _update_active_labels(self):
+        e = self._active_model()
+        text = f"使用中のモデル: {e.label}" if e else "使用中のモデル: なし（Model Manager で選んでください）"
+        if hasattr(self, "tuning_model_label"):
+            self.tuning_model_label.setText(text)
+        if hasattr(self, "overview_model_card"):
+            self.overview_model_card.setText("RVC MODEL\n" + (e.label if e else "未選択"))
+
+    def _import_model(self):
+        pth, _ = QFileDialog.getOpenFileName(self, "モデル（.pth）を選択", "", "RVC model (*.pth)")
+        if not pth:
+            return
+        index, _ = QFileDialog.getOpenFileName(self, ".index を選択（なければキャンセル）",
+                                               str(Path(pth).parent), "Index (*.index)")
+        image, _ = QFileDialog.getOpenFileName(self, "画像を選択（なければキャンセル）",
+                                               str(Path(pth).parent), "Image (*.jpg *.jpeg *.png *.webp)")
+        name, ok = QInputDialog.getText(self, "モデル名", "モデル名（半角英数字）:", text=Path(pth).stem)
+        if not ok:
+            return
+        QApplication.setOverrideCursor(Qt.CursorShape.WaitCursor)
+        try:
+            self.statusBar().showMessage("モデルをコピー中…（.index が大きいと時間がかかります）")
+            QApplication.processEvents()
+            entry = model_lib.import_model(MODELS_ROOT, name, Path(pth), Path(index) if index else None,
+                                           Path(image) if image else None)
+        except (model_lib.ModelError, OSError) as exc:
+            QApplication.restoreOverrideCursor()
+            QMessageBox.warning(self, "追加できません", str(exc))
+            return
+        QApplication.restoreOverrideCursor()
+        self._refresh_models(select=entry.name)
+        self.statusBar().showMessage(f"モデル「{entry.name}」を追加しました。声の高さなどを設定して「設定を保存」してください")
+
+    def _replace_model_file(self):
+        e = self._selected_model()
+        if e is None:
+            return
+        path, _ = QFileDialog.getOpenFileName(self, "差し替えるファイルを選択", "",
+                                              "Index / Image (*.index *.jpg *.jpeg *.png *.webp)")
+        if not path:
+            return
+        QApplication.setOverrideCursor(Qt.CursorShape.WaitCursor)
+        try:
+            model_lib.add_file(e, Path(path))
+        except (model_lib.ModelError, OSError) as exc:
+            QApplication.restoreOverrideCursor()
+            QMessageBox.warning(self, "差し替えできません", str(exc))
+            return
+        QApplication.restoreOverrideCursor()
+        self._refresh_models(select=e.name)
+        self.statusBar().showMessage("差し替えました（古いファイルは models/_trash に移動しました）")
+
+    def _rename_model(self):
+        e = self._selected_model()
+        if e is None:
+            return
+        new, ok = QInputDialog.getText(self, "名前を変更", "新しいモデル名（半角英数字）:", text=e.name)
+        if not ok or new.strip() == e.name:
+            return
+        try:
+            renamed = model_lib.rename_model(MODELS_ROOT, e.name, new)
+        except (model_lib.ModelError, OSError) as exc:
+            QMessageBox.warning(self, "名前を変更できません", str(exc))
+            return
+        if self.settings.get("active_model") == e.name:
+            self.settings["active_model"] = renamed.name
+            self._save_settings()
+        self._refresh_models(select=renamed.name)
+
+    def _archive_model(self):
+        e = self._selected_model()
+        if e is None:
+            return
+        answer = QMessageBox.question(self, "ゴミ箱へ移動",
+                                      f"「{e.label}」を assets/models/_trash に移動します。\n"
+                                      "完全には削除しないので、あとで戻せます。よろしいですか？")
+        if answer != QMessageBox.StandardButton.Yes:
+            return
+        try:
+            dest = model_lib.archive_model(MODELS_ROOT, e.name)
+        except (model_lib.ModelError, OSError) as exc:
+            QMessageBox.warning(self, "移動できません", str(exc))
+            return
+        self._refresh_models()
+        self.statusBar().showMessage(f"移動しました: {dest}")
+
+    def _show_model_hashes(self):
+        e = self._selected_model()
+        if e is None:
+            return
+        QApplication.setOverrideCursor(Qt.CursorShape.WaitCursor)
+        try:
+            details = [model_lib.file_details(p, with_hash=True) for p in e.pth_files + e.index_files]
+        finally:
+            QApplication.restoreOverrideCursor()
+        text = "\n\n".join(
+            f"{d['name']}\nサイズ: {model_lib.human_size(d['bytes'])}\nSHA-256: {d['sha256']}"
+            + (f"\n形式: {d['format']}" if "format" in d else "") for d in details) or "ファイルがありません"
+        QMessageBox.information(self, "ファイルの詳細", text)
+
+    def _open_folder(self, path: Path):
+        Path(path).mkdir(parents=True, exist_ok=True)
+        QDesktopServices.openUrl(QUrl.fromLocalFile(str(path)))
 
     def _settings_page(self):
         page = QWidget()

@@ -8,7 +8,7 @@ RVC voice analysis and tuning companion for **VCClient 2.x CUDA** on Windows, ta
 - Acoustic analysis: RMS/peak dBFS, clipping ratio, spectral centroid, zero-crossing rate
 - Human-readable input-quality suggestions
 - Local tuning profiles (Pitch, Index Rate, Protect, RMS mix)
-- 007 model file presence check
+- Model Manager: add / choose / rename / archive RVC models with per-model settings
 - Configurable VCClient HTTP connectivity probe
 
 ## Setup
@@ -40,6 +40,16 @@ The analyzer now reports:
 - JSON, CSV and TXT report export, plus WAV export
 
 The F0 and SNR values are lightweight estimates for troubleshooting, not calibrated studio measurements. A room with no true silent interval can make the noise estimate unreliable.
+
+## Model Manager
+Models live in `assets/models/<name>/` (one `.pth`, optional `.index` and image). From the **Model Manager** tab you can:
+- add a model (`.pth` + optional `.index` / image are copied in; existing models are never overwritten)
+- choose the model in use (★); its saved settings are loaded into **Voice Tuning**
+- edit per-model settings: display name, voice type, the model's voice pitch (Hz), Pitch / Index Rate / Protect / RMS Mix, notes — saved to `model.json` in the model folder
+- replace the `.index` or image, rename, show file sizes and SHA-256, open the folder
+- move a model to `assets/models/_trash` (never deleted outright)
+
+Saving in **Voice Tuning** (or auto-tuning after analysis) also updates the active model's settings. `.pth` weights are never modified or unpickled. Loading a model into VCClient is not automated yet (its API is still unverified).
 
 ## Automatic tuning from the voice report
 After each recording is analysed, VoiceCraft updates the **Voice Tuning** values automatically (can be turned off with the checkbox) and adds section 07 to the report with the reason for each value:

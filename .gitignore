@@ -6,3 +6,5 @@ recordings/*.wav
 assets/models/**/*.pth
 assets/models/**/*.index
 .pytest_cache/
+assets/models/**/model.json
+assets/models/_trash/
