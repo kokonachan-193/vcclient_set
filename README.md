@@ -29,3 +29,17 @@ The first version deliberately does not send guessed write requests. VCClient 2.
 - The acoustic indicators are measurements, not an objective "human-likeness score".
 - Use A/B listening with matched loudness to judge converted speech.
 - Model files are not committed to Git. Keep private/licensed weights out of the repository.
+
+## Detailed voice diagnostics (v0.2 development update)
+The analyzer now reports:
+- Overall and speech-only RMS / peak, speech activity and silence ratios
+- Speech-frame level percentiles and dynamic range
+- Noise-floor and SNR **proxies** (only when non-speech frames exist)
+- F0 median/range/variation and periodicity confidence
+- Spectral centroid, rolloff, bandwidth, flatness and broad band-energy ratios
+- JSON, CSV and TXT report export, plus WAV export
+
+The F0 and SNR values are lightweight estimates for troubleshooting, not calibrated studio measurements. A room with no true silent interval can make the noise estimate unreliable.
+
+Run the analyzer unit tests with:
+`python -m unittest discover -s tests`
