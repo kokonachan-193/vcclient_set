@@ -1,0 +1,7 @@
+.venv/
+__pycache__/
+*.py[cod]
+config/settings.json
+recordings/*.wav
+assets/models/**/*.pth
+assets/models/**/*.index
