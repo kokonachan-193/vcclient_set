@@ -184,7 +184,7 @@ class MainWindow(QMainWindow):
                 "F0は自己相関による概算です。声質・性別・年齢・人間らしさを断定する指標ではありません。",
                 "スペクトル重心は明るさの傾向を示す値で、良し悪しを直接表すものではありません。",
             ])
-            self.analysis_output.setPlainText("\\n".join(lines))
+            self.analysis_output.setPlainText("\n".join(lines))
 
             RECORDINGS_DIR.mkdir(parents=True, exist_ok=True)
             sf.write(RECORDINGS_DIR / "last_input.wav", samples, int(self.settings["sample_rate"]))
