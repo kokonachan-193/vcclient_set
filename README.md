@@ -41,6 +41,13 @@ The analyzer now reports:
 
 The F0 and SNR values are lightweight estimates for troubleshooting, not calibrated studio measurements. A room with no true silent interval can make the noise estimate unreliable.
 
+## おすすめ設定 (recommended VCClient settings)
+The **おすすめ設定** tab turns the analysis into VCClient settings that aim to sound like the model while still sounding like a person talking:
+1. Analyse your voice in **Voice Analyzer**, set the model's voice pitch, and move the slider between 自然さ重視 and モデルらしさ重視.
+2. **候補を作成** shows three candidates (自然さ重視 / バランス / モデルらしさ重視) with an estimated おすすめ度, model-likeness and naturalness score, and the reasons. Apply one to Voice Tuning (it also covers F0 Det and Silent Threshold).
+3. Set the same values in VCClient, then record VCClient's output (e.g. a virtual audio cable) with **変換後の声を録音**. VoiceCraft scores the converted voice (pitch vs. the model, flat/robotic intonation, pitch jumps, metallic noise, clipping) and proposes changes you can apply with one click.
+Scores are heuristic estimates from simple acoustic measurements; use them to decide what to try next, and judge by listening.
+
 ## Model Manager
 Models live in `assets/models/<name>/` (one `.pth`, optional `.index` and image). From the **Model Manager** tab you can:
 - add a model (`.pth` + optional `.index` / image are copied in; existing models are never overwritten)

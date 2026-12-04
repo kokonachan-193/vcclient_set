@@ -12,13 +12,14 @@ from PySide6.QtCore import QThread, Qt, QUrl, Signal
 from PySide6.QtGui import QDesktopServices, QPixmap
 from PySide6.QtWidgets import (
     QApplication, QCheckBox, QComboBox, QDialog, QDialogButtonBox, QDoubleSpinBox, QFileDialog,
-    QFormLayout, QHBoxLayout, QInputDialog, QSlider, QLabel, QLineEdit, QListWidget, QListWidgetItem, QMainWindow,
+    QFormLayout, QHBoxLayout, QInputDialog, QSlider, QLabel, QLineEdit, QListWidget, QListWidgetItem, QMainWindow, QTableWidget, QTableWidgetItem,
     QMessageBox, QPlainTextEdit, QPushButton, QTabWidget, QTextEdit, QVBoxLayout, QWidget,
 )
 
 from .analyzer import analyze, recommendations
 from .audio import AudioRecorder
 from . import model_tools
+from . import recommend
 from . import models as model_lib
 from .tuning import TuningSuggestion, suggest_tuning
 from .vcclient import VCClientConnector, describe_probe
@@ -63,6 +64,7 @@ class MainWindow(QMainWindow):
         self.tabs.addTab(self._overview_page(), "Overview")
         self.tabs.addTab(self._analyzer_page(), "Voice Analyzer")
         self.tabs.addTab(self._tuning_page(), "Voice Tuning")
+        self.tabs.addTab(self._recommend_page(), "おすすめ設定")
         self.tabs.addTab(self._models_page(), "Model Manager")
         self.tabs.addTab(self._settings_page(), "Settings")
         self._seed_active_profile()
@@ -77,7 +79,8 @@ class MainWindow(QMainWindow):
     def _load_settings(self) -> dict:
         defaults = {"sample_rate": 48000, "vcclient_url": "http://127.0.0.1:18888",
                     "vcclient_probe_path": "/", "pitch": 0.0, "index_rate": 0.65,
-                    "protect": 0.33, "rms_mix": 0.25, "model_f0_hz": 0.0, "auto_tune": True, "active_model": ""}
+                    "protect": 0.33, "rms_mix": 0.25, "model_f0_hz": 0.0, "auto_tune": True, "active_model": "",
+                    "f0_detector": "rmvpe", "silent_threshold_db": -60.0, "preference_model": 50}
         try:
             if CONFIG_PATH.exists():
                 defaults.update(json.loads(CONFIG_PATH.read_text(encoding="utf-8")))
@@ -191,6 +194,7 @@ class MainWindow(QMainWindow):
             if self.auto_tune_check.isChecked():
                 self.last_suggestion = self._apply_suggestion(metrics)
             self.analysis_output.setPlainText(self._format_report(metrics, self.last_suggestion))
+            self._update_recommend_status()
             self.save_report_button.setEnabled(True)
             self.save_wav_button.setEnabled(True)
             RECORDINGS_DIR.mkdir(parents=True, exist_ok=True)
@@ -321,6 +325,17 @@ class MainWindow(QMainWindow):
             control.setValue(float(self.settings.get(key, default)))
             self.tuning_controls[key] = control
             form.addRow(label, control)
+        self.f0_detector_combo = QComboBox()
+        self.f0_detector_combo.addItems(list(recommend.F0_DETECTORS))
+        self.f0_detector_combo.setCurrentText(str(self.settings.get("f0_detector", "rmvpe")))
+        form.addRow("F0検出 (F0 Det)", self.f0_detector_combo)
+        self.silent_control = QDoubleSpinBox()
+        self.silent_control.setRange(-100, 0)
+        self.silent_control.setDecimals(0)
+        self.silent_control.setSingleStep(5)
+        self.silent_control.setSuffix(" dB")
+        self.silent_control.setValue(float(self.settings.get("silent_threshold_db", -60.0)))
+        form.addRow("無音しきい値", self.silent_control)
         self.model_f0_control = QDoubleSpinBox()
         self.model_f0_control.setRange(0, 1000)
         self.model_f0_control.setDecimals(1)
@@ -388,10 +403,231 @@ class MainWindow(QMainWindow):
         for key, control in self.tuning_controls.items():
             self.settings[key] = control.value()
         self.settings["model_f0_hz"] = self.model_f0_control.value()
+        self.settings["f0_detector"] = self.f0_detector_combo.currentText()
+        self.settings["silent_threshold_db"] = self.silent_control.value()
         self._save_settings()
         saved_to = self._persist_active_profile()
         QMessageBox.information(self, "保存", "プロファイルを保存しました。" +
                                 (f"\nモデル「{saved_to}」の設定にも保存しました。" if saved_to else ""))
+
+    # ------------------------------------------------------------------ おすすめ設定
+
+    def _recommend_page(self):
+        page = QWidget()
+        layout = QVBoxLayout(page)
+        intro = QLabel("① Voice Analyzer で自分の声を分析 → ② 候補を作成して選ぶ → ③ VCClient に同じ値を設定して話す → "
+                       "④ 変換後の声を録音して評価 → 提案を反映、を繰り返して詰めていきます。")
+        intro.setWordWrap(True)
+        layout.addWidget(intro)
+        pref = QHBoxLayout()
+        pref.addWidget(QLabel("自然さ重視"))
+        self.preference_slider = QSlider(Qt.Orientation.Horizontal)
+        self.preference_slider.setRange(0, 100)
+        self.preference_slider.setValue(int(self.settings.get("preference_model", 50)))
+        self.preference_slider.valueChanged.connect(self._preference_changed)
+        pref.addWidget(self.preference_slider, 1)
+        pref.addWidget(QLabel("モデルらしさ重視"))
+        layout.addLayout(pref)
+        self.recommend_status = QLabel()
+        self.recommend_status.setWordWrap(True)
+        layout.addWidget(self.recommend_status)
+        make = QPushButton("候補を作成")
+        make.clicked.connect(self._make_candidates)
+        layout.addWidget(make)
+        self.candidate_table = QTableWidget(0, 10)
+        self.candidate_table.setHorizontalHeaderLabels(
+            ["おすすめ度", "候補", "モデルらしさ", "自然さ", "Pitch", "Index", "Protect", "RMS Mix", "F0検出", "無音しきい値"])
+        self.candidate_table.setSelectionBehavior(QTableWidget.SelectionBehavior.SelectRows)
+        self.candidate_table.setEditTriggers(QTableWidget.EditTrigger.NoEditTriggers)
+        self.candidate_table.itemSelectionChanged.connect(self._show_candidate_reasons)
+        self.candidate_table.setMaximumHeight(140)
+        layout.addWidget(self.candidate_table)
+        self.candidate_reasons = QLabel("候補を作成すると、ここに理由が表示されます。")
+        self.candidate_reasons.setWordWrap(True)
+        self.candidate_reasons.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
+        self.candidate_reasons.setStyleSheet("background:#202c3c;border-radius:8px;padding:8px;")
+        layout.addWidget(self.candidate_reasons)
+        apply_candidate = QPushButton("選んだ候補を Voice Tuning に反映")
+        apply_candidate.clicked.connect(self._apply_candidate)
+        layout.addWidget(apply_candidate)
+
+        title = QLabel("変換後の声を評価")
+        title.setStyleSheet("font-size:16px;font-weight:700;padding-top:10px;")
+        layout.addWidget(title)
+        hint = QLabel("VCClient の出力を録音できる入力デバイス（例: 仮想オーディオケーブルの出力側、ステレオミキサー）を選び、"
+                      "VCClient で変換しながら 15〜30 秒話してください。")
+        hint.setWordWrap(True)
+        layout.addWidget(hint)
+        row = QHBoxLayout()
+        self.output_device_combo = QComboBox()
+        self._fill_input_devices(self.output_device_combo)
+        row.addWidget(QLabel("録音デバイス"))
+        row.addWidget(self.output_device_combo, 1)
+        self.output_record_button = QPushButton("● 変換後の声を録音")
+        self.output_record_button.clicked.connect(self._toggle_output_recording)
+        row.addWidget(self.output_record_button)
+        layout.addLayout(row)
+        self.evaluation_label = QLabel("まだ評価していません。")
+        self.evaluation_label.setWordWrap(True)
+        self.evaluation_label.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
+        self.evaluation_label.setStyleSheet("background:#202c3c;border-radius:8px;padding:8px;")
+        layout.addWidget(self.evaluation_label, 1)
+        self.apply_evaluation_button = QPushButton("提案を Voice Tuning に反映")
+        self.apply_evaluation_button.setEnabled(False)
+        self.apply_evaluation_button.clicked.connect(self._apply_evaluation)
+        layout.addWidget(self.apply_evaluation_button)
+        note = QLabel("点数は簡単な音響測定からの推定値です。最終的には耳で聞き比べて決めてください。"
+                      "VCClient への自動反映は API の仕様確認後に追加します。今は VCClient の画面で同じ値を設定してください"
+                      "（Pitch = Tune、Index = Index Ratio、F0検出 = F0 Det、無音しきい値 = Silent Threshold）。")
+        note.setWordWrap(True)
+        layout.addWidget(note)
+        self.candidates, self.output_recorder, self.last_evaluation = [], None, None
+        self._update_recommend_status()
+        return page
+
+    def _fill_input_devices(self, combo):
+        combo.clear()
+        try:
+            for index, device in enumerate(sd.query_devices()):
+                if device["max_input_channels"] > 0:
+                    combo.addItem(f'{index}: {device["name"]}', index)
+        except Exception as exc:  # noqa: BLE001
+            combo.addItem(f"取得失敗: {exc}", None)
+
+    def _weight_model(self) -> float:
+        return self.preference_slider.value() / 100.0
+
+    def _preference_changed(self, value):
+        self.settings["preference_model"] = int(value)
+        self._save_settings()
+        if self.candidates:
+            self._make_candidates()
+
+    def _update_recommend_status(self):
+        if not hasattr(self, "recommend_status"):
+            return
+        e = self._active_model() if hasattr(self, "models") else None
+        f0 = self.model_f0_control.value()
+        model_text = (f"使用中のモデル: {e.label if e else 'なし'}（声の高さ "
+                      + (f"{f0:.0f} Hz" if f0 else "未設定 → Model Manager か Voice Tuning で設定してください") + "）")
+        voice = (f"入力の声: 分析済み（声の高さ {self.last_metrics['f0_median_hz']:.0f} Hz）"
+                 if self.last_metrics and self.last_metrics.get("f0_median_hz") else
+                 "入力の声: 未分析 → Voice Analyzer で録音・分析してください")
+        self.recommend_status.setText(voice + "\n" + model_text)
+
+    def _make_candidates(self):
+        self._update_recommend_status()
+        if self.last_metrics is None:
+            QMessageBox.information(self, "おすすめ設定", "先に Voice Analyzer で自分の声を録音・分析してください。")
+            return
+        self.candidates = recommend.make_candidates(
+            self.last_metrics, self.model_f0_control.value() or None, self._weight_model(),
+            self.tuning_controls["pitch"].value())
+        t = self.candidate_table
+        t.setRowCount(len(self.candidates))
+        for row, c in enumerate(self.candidates):
+            v = c.values
+            cells = [f"{c.stars} {c.score}", c.title, str(c.model_score), str(c.natural_score),
+                     f"{v['pitch']:+.0f}", f"{v['index_rate']:.2f}", f"{v['protect']:.2f}", f"{v['rms_mix']:.2f}",
+                     v["f0_detector"], f"{v['silent_threshold_db']:.0f} dB"]
+            for col, text in enumerate(cells):
+                t.setItem(row, col, QTableWidgetItem(text))
+        t.selectRow(0)
+        self._show_candidate_reasons()
+        self.statusBar().showMessage("候補を作成しました（おすすめ度の高い順）")
+
+    def _selected_candidate(self):
+        rows = {i.row() for i in self.candidate_table.selectedItems()}
+        if not rows or not self.candidates:
+            return None
+        return self.candidates[min(rows)]
+
+    def _show_candidate_reasons(self):
+        c = self._selected_candidate()
+        if c is None:
+            return
+        self.candidate_reasons.setText(
+            f"{c.title}　おすすめ度 {c.score}（モデルらしさ {c.model_score} / 自然さ {c.natural_score}、推定）\n"
+            + "\n".join(f"• {r}" for r in c.reasons))
+
+    def _apply_values_to_tuning(self, values: dict):
+        for key in recommend.TUNING_KEYS:
+            if key in values:
+                self.tuning_controls[key].setValue(float(values[key]))
+        if "f0_detector" in values:
+            self.f0_detector_combo.setCurrentText(values["f0_detector"])
+        if "silent_threshold_db" in values:
+            self.silent_control.setValue(float(values["silent_threshold_db"]))
+        for key in recommend.TUNING_KEYS:
+            self.settings[key] = self.tuning_controls[key].value()
+        self.settings["f0_detector"] = self.f0_detector_combo.currentText()
+        self.settings["silent_threshold_db"] = self.silent_control.value()
+        self._save_settings()
+        self._persist_active_profile()
+
+    def _apply_candidate(self):
+        c = self._selected_candidate()
+        if c is None:
+            QMessageBox.information(self, "おすすめ設定", "先に「候補を作成」して、表から候補を選んでください。")
+            return
+        self._apply_values_to_tuning(c.values)
+        v = c.values
+        QMessageBox.information(self, "反映しました",
+                                f"「{c.title}」を Voice Tuning に反映しました。VCClient にも同じ値を設定してください:\n\n"
+                                f"Tune (Pitch): {v['pitch']:+.0f}\nIndex Ratio: {v['index_rate']:.2f}\n"
+                                f"Protect: {v['protect']:.2f}\nF0 Det: {v['f0_detector']}\n"
+                                f"Silent Threshold: {v['silent_threshold_db']:.0f} dB\nRMS Mix: {v['rms_mix']:.2f}")
+
+    def _toggle_output_recording(self):
+        if self.output_recorder is None:
+            device = self.output_device_combo.currentData()
+            if device is None:
+                QMessageBox.warning(self, "録音", "録音デバイスを選んでください。")
+                return
+            try:
+                self.output_recorder = AudioRecorder(int(self.settings["sample_rate"]))
+                self.output_recorder.start(device)
+            except Exception as exc:  # noqa: BLE001
+                self.output_recorder = None
+                QMessageBox.critical(self, "録音エラー", str(exc))
+                return
+            self.output_record_button.setText("■ 録音停止・評価")
+            self.statusBar().showMessage("変換後の声を録音中…")
+            return
+        try:
+            samples = self.output_recorder.stop()
+            self.output_recorder = None
+            self.output_record_button.setText("● 変換後の声を録音")
+            rate = int(self.settings["sample_rate"])
+            if samples.size < rate * 3:
+                raise ValueError("録音が短すぎます。3秒以上録音してください。")
+            output = analyze(samples, rate)
+        except Exception as exc:  # noqa: BLE001
+            self.output_recorder = None
+            self.output_record_button.setText("● 変換後の声を録音")
+            QMessageBox.critical(self, "評価エラー", str(exc))
+            return
+        current = {k: self.tuning_controls[k].value() for k in recommend.TUNING_KEYS}
+        ev = recommend.evaluate_output(output, self.model_f0_control.value() or None, current,
+                                       self.last_metrics, self._weight_model())
+        self.last_evaluation = ev
+        model = "未採点（モデルの声の高さが未設定）" if ev.model_score is None else str(ev.model_score)
+        lines = [f"総合 {ev.overall}　/　モデルらしさ {model}　/　自然さ（人が話している感じ） {ev.natural_score}", "",
+                 "わかったこと:"] + [f"• {f}" for f in ev.findings] + ["", "提案:"] +                 [f"• {r}" for r in ev.adjustment_reasons]
+        self.evaluation_label.setText("\n".join(lines))
+        self.apply_evaluation_button.setEnabled(bool(ev.adjustments))
+        self.statusBar().showMessage(f"変換後の声を評価しました（総合 {ev.overall}）")
+
+    def _apply_evaluation(self):
+        if not self.last_evaluation or not self.last_evaluation.adjustments:
+            return
+        adj = self.last_evaluation.adjustments
+        self._apply_values_to_tuning(adj)
+        names = {"pitch": "Tune (Pitch)", "index_rate": "Index Ratio", "protect": "Protect", "rms_mix": "RMS Mix",
+                 "f0_detector": "F0 Det", "silent_threshold_db": "Silent Threshold"}
+        text = "\n".join(f"{names[k]}: {v:+.0f}" if k == "pitch" else f"{names[k]}: {v}" for k, v in adj.items())
+        self.apply_evaluation_button.setEnabled(False)
+        QMessageBox.information(self, "反映しました", "Voice Tuning に反映しました。VCClient でも次の値に変えて、もう一度録音・評価してください:\n\n" + text)
 
     # ------------------------------------------------------------------ Model Manager
 
@@ -442,6 +678,7 @@ class MainWindow(QMainWindow):
             ("index_rate", "Index Rate", 0, 1, 0.01, 2, ""),
             ("protect", "Protect", 0, 0.5, 0.01, 2, ""),
             ("rms_mix", "RMS Mix", 0, 1, 0.01, 2, ""),
+            ("silent_threshold_db", "無音しきい値", -100, 0, 5.0, 0, " dB"),
         ]:
             control = QDoubleSpinBox()
             control.setRange(low, high)
@@ -452,6 +689,9 @@ class MainWindow(QMainWindow):
                 control.setSpecialValueText("未設定")
             self.model_profile_controls[key] = control
             form.addRow(label, control)
+        self.model_f0_detector = QComboBox()
+        self.model_f0_detector.addItems(list(recommend.F0_DETECTORS))
+        form.addRow("F0検出", self.model_f0_detector)
         self.model_notes = QPlainTextEdit()
         self.model_notes.setPlaceholderText("メモ（入手元、ライセンス、得意な声など）")
         self.model_notes.setMaximumHeight(90)
@@ -571,12 +811,14 @@ class MainWindow(QMainWindow):
         for key, control in self.model_profile_controls.items():
             control.setValue(float(prof.get(key, model_lib.PROFILE_DEFAULTS[key])))
         self.model_notes.setPlainText(prof.get("notes", ""))
+        self.model_f0_detector.setCurrentText(prof.get("f0_detector", "rmvpe"))
 
     def _form_profile(self) -> dict:
         profile = {key: c.value() for key, c in self.model_profile_controls.items()}
         profile.update(display_name=self.model_display_name.text().strip(),
                        voice_type=self.model_voice_type.currentText().strip(),
-                       notes=self.model_notes.toPlainText())
+                       notes=self.model_notes.toPlainText(),
+                       f0_detector=self.model_f0_detector.currentText())
         return profile
 
     def _save_model_profile(self, quiet: bool = False):
@@ -610,6 +852,10 @@ class MainWindow(QMainWindow):
             self.settings[key] = float(profile[key])
         self.model_f0_control.setValue(float(profile["voice_f0_hz"]))
         self.settings["model_f0_hz"] = float(profile["voice_f0_hz"])
+        self.f0_detector_combo.setCurrentText(str(profile.get("f0_detector", "rmvpe")))
+        self.settings["f0_detector"] = str(profile.get("f0_detector", "rmvpe"))
+        self.silent_control.setValue(float(profile.get("silent_threshold_db", -60.0)))
+        self.settings["silent_threshold_db"] = float(profile.get("silent_threshold_db", -60.0))
         self._save_settings()
         self._update_active_labels()
 
@@ -617,6 +863,8 @@ class MainWindow(QMainWindow):
         for key in ("pitch", "index_rate", "protect", "rms_mix"):
             self.model_profile_controls[key].setValue(self.tuning_controls[key].value())
         self.model_profile_controls["voice_f0_hz"].setValue(self.model_f0_control.value())
+        self.model_profile_controls["silent_threshold_db"].setValue(self.silent_control.value())
+        self.model_f0_detector.setCurrentText(self.f0_detector_combo.currentText())
         self.statusBar().showMessage("Voice Tuning の値を取り込みました（「設定を保存」で確定します）")
 
     def _persist_active_profile(self) -> str | None:
@@ -627,6 +875,8 @@ class MainWindow(QMainWindow):
         for key in ("pitch", "index_rate", "protect", "rms_mix"):
             profile[key] = self.tuning_controls[key].value()
         profile["voice_f0_hz"] = self.model_f0_control.value()
+        profile["f0_detector"] = self.f0_detector_combo.currentText()
+        profile["silent_threshold_db"] = self.silent_control.value()
         e.profile = model_lib.save_profile(e.path, profile)
         if self._selected_model() is e:
             self._show_selected_model()
@@ -639,6 +889,7 @@ class MainWindow(QMainWindow):
             self.tuning_model_label.setText(text)
         if hasattr(self, "overview_model_card"):
             self.overview_model_card.setText("RVC MODEL\n" + (e.label if e else "未選択"))
+        self._update_recommend_status()
 
     def _import_model(self):
         pth, _ = QFileDialog.getOpenFileName(self, "モデル（.pth）を選択", "", "RVC model (*.pth)")

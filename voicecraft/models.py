@@ -33,6 +33,8 @@ PROFILE_DEFAULTS = {
     "index_rate": 0.65,
     "protect": 0.33,
     "rms_mix": 0.25,
+    "f0_detector": "rmvpe",
+    "silent_threshold_db": -60.0,
 }
 PROFILE_LIMITS = {
     "voice_f0_hz": (0.0, 1000.0),
@@ -40,6 +42,7 @@ PROFILE_LIMITS = {
     "index_rate": (0.0, 1.0),
     "protect": (0.0, 0.5),
     "rms_mix": (0.0, 1.0),
+    "silent_threshold_db": (-100.0, 0.0),
 }
 
 
