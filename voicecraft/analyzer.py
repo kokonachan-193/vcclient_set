@@ -124,7 +124,7 @@ def analyze(samples: np.ndarray, sample_rate: int) -> dict:
     else:
         f0_median = f0_p10 = f0_p90 = f0_std = f0_range_semitones = f0_variation_semitones = 0.0
 
-    voiced_percent = float(pitch.size / max(1, int(np.sum(speech_mask[::2]))) * 100.0)
+    voiced_percent = float(pitch.size / max(1, len(speech_frames[::2])) * 100.0)
     return {
         "duration_s": float(duration),
         "sample_rate_hz": int(sample_rate),
